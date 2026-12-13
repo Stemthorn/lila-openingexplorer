@@ -4,14 +4,18 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/coder/websocket"
@@ -20,7 +24,8 @@ import (
 const maxClientFrameBytes = 4096
 
 var (
-	stockfishPath string
+	stockfishPath      string
+	explorerMonitorURL string
 
 	activeSessions atomic.Int64
 	totalSessions  atomic.Int64
@@ -31,15 +36,33 @@ var (
 	healthOk      bool
 )
 
+// Engine searches share this container with the opening explorer. A lower
+// priority keeps /masters and /monitor schedulable while a search is running.
+func deprioritizeEngine(cmd *exec.Cmd) {
+	if cmd.Process == nil {
+		return
+	}
+	if err := syscall.Setpriority(syscall.PRIO_PROCESS, cmd.Process.Pid, 10); err != nil {
+		log.Printf("engine nice failed: %v", err)
+	}
+}
+
 func main() {
 	port := flag.String("port", "8082", "port to listen on")
 	flag.StringVar(&stockfishPath, "binary", "/usr/local/bin/stockfish", "path to stockfish binary")
+	flag.StringVar(
+		&explorerMonitorURL,
+		"explorer-monitor-url",
+		"http://127.0.0.1:9002/monitor",
+		"when set, GET /stockfish/ready also requires this URL to return 2xx",
+	)
 	flag.Parse()
 
 	probeStockfishVersion()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/stockfish/health", handleHealth)
+	mux.HandleFunc("/stockfish/ready", handleReady)
 	mux.HandleFunc("/stockfish/metrics", handleMetrics)
 	mux.HandleFunc("/stockfish/uci", handleUCIWebSocket)
 
@@ -113,6 +136,61 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func probeExplorerMonitor() (bool, string) {
+	url := strings.TrimSpace(explorerMonitorURL)
+	if url == "" {
+		return true, ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return false, err.Error()
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		// A slow /monitor means the process is up but the CPU is busy (Stockfish
+		// shares this machine). Failing readiness here makes Render recycle the
+		// whole container and the explorer returns 502 while it restarts.
+		var netErr net.Error
+		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+			log.Printf("explorer monitor slow; not failing readiness: %v", err)
+			return true, ""
+		}
+		return false, err.Error()
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return false, fmt.Sprintf("status %d", resp.StatusCode)
+	}
+	return true, ""
+}
+
+func handleReady(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, `{"error":"GET required"}`, http.StatusMethodNotAllowed)
+		return
+	}
+	healthMu.RLock()
+	ok := healthOk
+	ver := healthVersion
+	healthMu.RUnlock()
+	explorerOK, explorerErr := probeExplorerMonitor()
+	ready := ok && explorerOK
+	w.Header().Set("Content-Type", "application/json")
+	if !ready {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"ok":            ready,
+		"stockfish":     ok,
+		"version":       ver,
+		"explorer":      explorerOK,
+		"explorerError": explorerErr,
+	})
+}
+
 func handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "GET required", http.StatusMethodNotAllowed)
@@ -163,6 +241,7 @@ func handleUCIWebSocket(w http.ResponseWriter, r *http.Request) {
 		_ = c.Close(websocket.StatusInternalError, "engine start")
 		return
 	}
+	deprioritizeEngine(cmd)
 
 	var wg sync.WaitGroup
 	wg.Add(2)

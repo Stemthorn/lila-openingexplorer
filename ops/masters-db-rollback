@@ -1,0 +1,13 @@
+#!/bin/bash
+# Marks the previous masters RocksDB (/data/_db.prev) to be put back on the next container start.
+# /start-all.sh moves the current /data/_db to /data/_db.failed.<time> and /data/_db.prev to /data/_db.
+set -euo pipefail
+
+DATA_DIR="/data"
+if [[ ! -f "${DATA_DIR}/_db.prev/CURRENT" ]]; then
+  echo "No previous database at ${DATA_DIR}/_db.prev; nothing to roll back to." >&2
+  exit 1
+fi
+touch "${DATA_DIR}/_db.rollback"
+sync
+echo '{"rollback": "pending restart"}'

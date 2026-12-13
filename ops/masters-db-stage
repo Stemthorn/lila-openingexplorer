@@ -1,0 +1,48 @@
+#!/bin/bash
+# Unpacks an uploaded masters RocksDB beside the live one and marks it for the next start.
+#
+# Expects /data/incoming/masters-db.tar.zst and masters-db.tar.zst.sha256 (archive members _db/...).
+# Checks the checksum, unpacks into /data/_db.next.partial, checks for a RocksDB CURRENT file,
+# renames it to /data/_db.next and writes /data/_db.next.ready. The live explorer keeps serving
+# throughout; /start-all.sh swaps the databases on the next container start.
+set -euo pipefail
+
+DATA_DIR="/data"
+INCOMING="${DATA_DIR}/incoming"
+ARCHIVE="${INCOMING}/masters-db.tar.zst"
+CHECKSUM="${INCOMING}/masters-db.tar.zst.sha256"
+PARTIAL="${DATA_DIR}/_db.next.partial"
+NEXT="${DATA_DIR}/_db.next"
+
+for path in "${ARCHIVE}" "${CHECKSUM}"; do
+  if [[ ! -f "${path}" ]]; then
+    echo "Missing ${path}; upload it first." >&2
+    exit 1
+  fi
+done
+if [[ -e "${NEXT}" || -f "${DATA_DIR}/_db.next.ready" ]]; then
+  echo "${NEXT} already exists; run masters-db-prepare first." >&2
+  exit 1
+fi
+
+(cd "${INCOMING}" && sha256sum -c masters-db.tar.zst.sha256)
+
+first_member="$(zstd -d -qc "${ARCHIVE}" | tar -t | head -1 || true)"
+if [[ "${first_member}" != _db/* ]]; then
+  echo "Archive members must start with _db/, got: ${first_member:-empty}" >&2
+  exit 1
+fi
+
+rm -rf "${PARTIAL}"
+mkdir -p "${PARTIAL}"
+zstd -d -c "${ARCHIVE}" | tar -C "${PARTIAL}" --strip-components=1 -xf -
+if [[ ! -f "${PARTIAL}/CURRENT" ]]; then
+  echo "Unpacked database has no CURRENT file: ${PARTIAL}" >&2
+  exit 1
+fi
+sync
+mv "${PARTIAL}" "${NEXT}"
+touch "${DATA_DIR}/_db.next.ready"
+sync
+rm -f "${ARCHIVE}" "${CHECKSUM}"
+printf '{"staged": "%s", "bytes": %s}\n' "${NEXT}" "$(du -sb "${NEXT}" | cut -f1)"

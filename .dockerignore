@@ -11,3 +11,7 @@
 !start-all.sh
 !stockfish-wrapper/
 !stockfish-wrapper/**
+!lc0-wrapper/
+!lc0-wrapper/**
+!ops/
+!ops/**

@@ -33,3 +33,7 @@ Filter_blitz_bullet.py
 ## Local OS/checksum artifacts
 .DS_Store
 *.sha256
+
+## Production Render SSH targets (masters disk ops). See .env.production.example
+.env.production.local
+**/.env.production.local

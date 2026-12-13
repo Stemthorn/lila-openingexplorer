@@ -17,6 +17,7 @@ DATE_FAILS_PGN = "date_fails.pgn"
 RESULT_FAILS_PGN = "result_fails.pgn"
 HEADER_FAILS_PGN = "header_fails.pgn"
 RATING_FAILS_PGN = "rating_fails.pgn"
+UCI_FAILS_PGN = "uci_fails.pgn"
 # Optional 5th CLI path (backward compatible; ignored).
 REQUEST_FAILS_PGN = "request_fails.pgn"
 
@@ -73,6 +74,9 @@ def put_masters_until_ok(session: requests.Session, obj: dict) -> str:
             if "due to date" in res.text.lower():
                 return "date_rejected"
 
+        if res.status_code == 400 and "illegal uci" in res.text.lower():
+            return "uci_rejected"
+
         if res.status_code in (429, 502, 503, 504):
             if attempt >= MAX_PUT_ATTEMPTS:
                 raise SystemExit(
@@ -99,6 +103,7 @@ def main(
     result_fails_path: str = RESULT_FAILS_PGN,
     header_fails_path: str = HEADER_FAILS_PGN,
     rating_fails_path: str = RATING_FAILS_PGN,
+    uci_fails_path: str = UCI_FAILS_PGN,
     request_fails_path: str = REQUEST_FAILS_PGN,
     last_id: str | None = None,
 ):
@@ -108,6 +113,7 @@ def main(
     result_fails_f = None
     header_fails_f = None
     rating_fails_f = None
+    uci_fails_f = None
     run_header_written = set()
 
     last_id_key = last_id.strip() if last_id else None
@@ -142,6 +148,23 @@ def main(
             continue
 
         try:
+            move_ucis = mainline_uci_moves(game)
+            replay_failure = standard_replay_failure(move_ucis)
+            if replay_failure is not None:
+                fail_ply, fail_uci = replay_failure
+                if uci_fails_f is None:
+                    uci_fails_f = open(uci_fails_path, "a", encoding="utf-8")
+                if "uci" not in run_header_written:
+                    uci_fails_f.write(f"# run started {run_timestamp()}\n\n")
+                    run_header_written.add("uci")
+                print(
+                    f"# illegal from standard start ply {fail_ply} uci {fail_uci!r}",
+                    file=uci_fails_f,
+                )
+                print(game, file=uci_fails_f, end="")
+                uci_fails_f.write("\n\n")
+                continue
+
             obj = {
                 "event": game.headers["Event"],
                 "site": game.headers["Site"],
@@ -156,7 +179,7 @@ def main(
                     "rating": int(game.headers["BlackElo"]),
                 },
                 "winner": winner_value,
-                "moves": " ".join(m.uci() for m in game.end().board().move_stack)
+                "moves": " ".join(move_ucis),
             }
         except (KeyError, ValueError) as err:
             if header_fails_f is None:
@@ -198,6 +221,16 @@ def main(
             print(game, file=date_fails_f, end="")
             date_fails_f.write("\n\n")
             continue
+        if import_result == "uci_rejected":
+            if uci_fails_f is None:
+                uci_fails_f = open(uci_fails_path, "a", encoding="utf-8")
+            if "uci" not in run_header_written:
+                uci_fails_f.write(f"# run started {run_timestamp()}\n\n")
+                run_header_written.add("uci")
+            print(f"# rejected import id: {obj['id']} (illegal uci from server)", file=uci_fails_f)
+            print(game, file=uci_fails_f, end="")
+            uci_fails_f.write("\n\n")
+            continue
         print(obj["id"])
 
     if seek_last and not seen_last:
@@ -213,9 +246,25 @@ def main(
         header_fails_f.close()
     if rating_fails_f is not None:
         rating_fails_f.close()
+    if uci_fails_f is not None:
+        uci_fails_f.close()
 
 
 INVALID_RESULT = object()
+
+
+def mainline_uci_moves(game: chess.pgn.Game) -> list[str]:
+    return [move.uci() for move in game.mainline_moves()]
+
+
+def standard_replay_failure(move_ucis: list[str]) -> tuple[int, str] | None:
+    board = chess.Board()
+    for ply_index, uci in enumerate(move_ucis):
+        move = chess.Move.from_uci(uci)
+        if move not in board.legal_moves:
+            return ply_index + 1, uci
+        board.push(move)
+    return None
 
 
 def run_timestamp() -> str:
@@ -270,6 +319,12 @@ if __name__ == "__main__":
         help=f"Append rating policy rejects here (default: {RATING_FAILS_PGN})",
     )
     parser.add_argument(
+        "--uci-fails",
+        dest="uci_fails",
+        default=UCI_FAILS_PGN,
+        help=f"Append illegal-from-standard-start games here (default: {UCI_FAILS_PGN})",
+    )
+    parser.add_argument(
         "legacy_5th",
         nargs="?",
         default=None,
@@ -294,6 +349,7 @@ if __name__ == "__main__":
         result_fails_path=args.result_fails,
         header_fails_path=args.header_fails,
         rating_fails_path=args.rating_fails,
+        uci_fails_path=args.uci_fails,
         request_fails_path=args.legacy_5th or REQUEST_FAILS_PGN,
         last_id=args.last_id,
     )

@@ -1,0 +1,25 @@
+#!/bin/bash
+# Frees room on the explorer disk for a new masters RocksDB and prints the free space.
+#
+# Removes only what the swap scheme leaves behind: the previous database kept for rollback
+# (/data/_db.prev), an unfinished or unused staged database (/data/_db.next*), databases moved
+# aside by a rollback (/data/_db.failed.*) and old uploads in /data/incoming. Never touches the
+# live /data/_db. Run by scripts/publish-masters-explorer.sh over SSH before an upload.
+#
+# Prints one JSON line: {"freeBytes": N, "liveDbBytes": N}.
+set -euo pipefail
+
+DATA_DIR="/data"
+
+if [[ -f "${DATA_DIR}/_db.next.ready" || -f "${DATA_DIR}/_db.rollback" ]]; then
+  echo "A swap or rollback is still pending (marker in ${DATA_DIR}); restart the service or remove the marker first." >&2
+  exit 1
+fi
+
+rm -rf "${DATA_DIR}/_db.prev" "${DATA_DIR}/_db.next" "${DATA_DIR}/_db.next.partial" "${DATA_DIR}"/_db.failed.*
+rm -rf "${DATA_DIR}/incoming"
+mkdir -p "${DATA_DIR}/incoming"
+
+free_bytes="$(df -B1 --output=avail "${DATA_DIR}" | tail -1 | tr -d '[:space:]')"
+live_bytes="$(du -sb "${DATA_DIR}/_db" | cut -f1)"
+printf '{"freeBytes": %s, "liveDbBytes": %s}\n' "${free_bytes}" "${live_bytes}"
