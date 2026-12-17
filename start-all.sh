@@ -12,6 +12,10 @@ LC0_READY_TIMEOUT_SECONDS=120
 PROCESS_RESTART_LIMIT=5
 PROCESS_RESTART_DELAY_SECONDS=2
 SUPERVISE_POLL_SECONDS=2
+# RocksDB memory limits. The service has 512 MiB in total and one Stockfish session takes about 250,
+# so the explorer cannot run on its own defaults (4 GiB cache, 128 MiB write buffers).
+EXPLORER_DB_CACHE_BYTES=$((32 * 1024 * 1024))
+EXPLORER_DB_WRITE_BUFFER_BYTES=$((16 * 1024 * 1024))
 
 cleanup() {
   if [[ -n "${CADDY_PID}" ]]; then
@@ -67,7 +71,9 @@ wait_for_http() {
 start_explorer() {
   echo "=== Starting lila-openingexplorer on 127.0.0.1:9002 ==="
   DISABLE_BLACKLIST_UPDATE="${DISABLE_BLACKLIST_UPDATE:-1}" \
-    /usr/local/bin/lila-openingexplorer --db /data/_db --bind 127.0.0.1:9002 &
+    /usr/local/bin/lila-openingexplorer --db /data/_db --bind 127.0.0.1:9002 \
+    --db-cache "${EXPLORER_DB_CACHE_BYTES}" \
+    --db-write-buffer "${EXPLORER_DB_WRITE_BUFFER_BYTES}" &
   EXPLORER_PID="${!}"
 }
 

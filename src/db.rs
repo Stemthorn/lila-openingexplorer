@@ -27,6 +27,11 @@ pub struct DbOpt {
     /// RAM, leaving some memory for the operating system.
     #[arg(long, default_value = "4294967296")]
     db_cache: usize,
+    /// Total size in bytes of the in-memory write buffers, across all column
+    /// families. Reaching it flushes the largest buffer to disk. Counts in
+    /// addition to the block cache.
+    #[arg(long, default_value = "134217728")]
+    db_write_buffer: usize,
     /// Rate limits for writes to disk in bytes per second. This is used to
     /// limit the speed of indexing and importing (flushes and compactions),
     /// so that enough bandwidth remains to respond to queries. Use a sustained
@@ -171,7 +176,7 @@ impl Database {
         db_opts.create_missing_column_families(true);
         db_opts.set_max_background_jobs(if opt.db_compaction_readahead { 2 } else { 4 });
         db_opts.set_ratelimiter(opt.db_rate_limit, 100_000, 10);
-        db_opts.set_write_buffer_size(128 * 1024 * 1024); // bulk loads
+        db_opts.set_db_write_buffer_size(opt.db_write_buffer);
         db_opts.set_track_and_verify_wals_in_manifest(true);
 
         db_opts.set_use_direct_io_for_flush_and_compaction(true);
