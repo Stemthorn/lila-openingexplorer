@@ -23,11 +23,18 @@ import (
 
 const maxClientFrameBytes = 4096
 
+// One Stockfish process takes about 250 MiB of the service's 512 MiB, so a
+// second one beside the opening explorer gets the container killed.
+const maxSessions = 1
+
 var (
+	sessionSlots = make(chan struct{}, maxSessions)
+
 	stockfishPath      string
 	explorerMonitorURL string
 
 	activeSessions atomic.Int64
+	waitingClients atomic.Int64
 	totalSessions  atomic.Int64
 	killCount      atomic.Int64
 
@@ -198,12 +205,43 @@ func handleMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	_, _ = fmt.Fprintf(w, "stockfish_wrapper_active_sessions %d\n", activeSessions.Load())
+	_, _ = fmt.Fprintf(w, "stockfish_wrapper_waiting_clients %d\n", waitingClients.Load())
 	_, _ = fmt.Fprintf(w, "stockfish_wrapper_total_sessions %d\n", totalSessions.Load())
 	_, _ = fmt.Fprintf(w, "stockfish_wrapper_kill_count %d\n", killCount.Load())
 }
 
+// waitForSessionSlot blocks until a session slot is free. It returns false, with
+// no slot taken, when the client disconnects first.
+func waitForSessionSlot(ctx context.Context) bool {
+	select {
+	case sessionSlots <- struct{}{}:
+		return true
+	default:
+	}
+	waitingClients.Add(1)
+	defer waitingClients.Add(-1)
+	started := time.Now()
+	log.Printf("stockfish session limit reached (%d); client waiting", maxSessions)
+	select {
+	case sessionSlots <- struct{}{}:
+		log.Printf("stockfish session slot free after %s", time.Since(started).Round(time.Millisecond))
+		return true
+	case <-ctx.Done():
+		log.Printf("waiting client left after %s", time.Since(started).Round(time.Millisecond))
+		return false
+	}
+}
+
 func handleUCIWebSocket(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	// Wait before the WebSocket handshake: the API starts its engine start-up
+	// timeout once the socket opens, so time in the queue does not count.
+	if !waitForSessionSlot(ctx) {
+		return
+	}
+	// Deferred first, so it runs last: the engine process has exited by then.
+	defer func() { <-sessionSlots }()
+
 	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		OriginPatterns:  []string{"*"},
 		CompressionMode: websocket.CompressionDisabled,
